@@ -1,0 +1,22 @@
+Live Gateway Activation Checklist
+
+The supplied source does not include a live gateway adapter. Before implementing
+one, provide the selected provider's official API documentation and confirm an
+eligible merchant account is approved by that provider.
+
+Required provider capabilities:
+1. Create payment/order or payment intent with server-generated unique order ID.
+2. Server-side order status lookup OR signed webhook callback.
+3. Documented signature verification (HMAC/public-key as provider specifies).
+4. Amount, currency, merchant/order reference, and transaction ID validation.
+5. Idempotency and duplicate callback protection.
+6. Refund/reversal and settlement reconciliation behavior.
+7. Sandbox credentials and successful end-to-end test results.
+
+Never accept a browser redirect, screenshot, UTR text, or unsigned webhook alone
+as proof of payment. Mark an order paid only after the provider's authenticated
+server-side confirmation and exact amount/order matching.
+
+Do not put secrets in source control or chat. Store them in server environment
+variables or protected server-side configuration. Rotate any credentials that
+were previously exposed in public ZIPs or screenshots.

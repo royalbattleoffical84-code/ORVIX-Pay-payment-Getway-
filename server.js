@@ -10,6 +10,25 @@ const API_KEY = process.env.ORVIX_IMAP_API_KEY || '';
 const PORT = process.env.PORT || 3000;
 const gate = new fam.AccountGate({breakerThreshold:3, breakerPauseMs:600000});
 const cfg = {lookbackDays:3,maxFetch:15,maxMailBytes:3000000,imapTimeoutMs:20000,requireAuth:true};
+
+// Safe diagnostics: log payment verification flow without logging UTR, Gmail address,
+// App Password, API key, request body, or payment content.
+const cryptoHash = value => crypto.createHash('sha256').update(String(value || '')).digest('hex').slice(0, 10);
+app.use((req, res, next) => {
+  if (/^\/v1\/(search-utr|test-login|recent|fam-create-order)$/.test(req.path)) {
+    const started = Date.now();
+    const route = req.path;
+    console.log('[PAYMENT_DIAG] request', JSON.stringify({
+      route, method: req.method, requestId: crypto.randomBytes(4).toString('hex')
+    }));
+    res.on('finish', () => {
+      console.log('[PAYMENT_DIAG] response', JSON.stringify({
+        route, httpStatus: res.statusCode, durationMs: Date.now() - started
+      }));
+    });
+  }
+  next();
+});
 function auth(req,res,next) {
   const got = String(req.headers.authorization || '').replace(/^Bearer\s+/i,'').trim();
   const expected = String(API_KEY || '').trim();
@@ -22,6 +41,9 @@ function auth(req,res,next) {
     gotBuffer.length !== expectedBuffer.length ||
     !crypto.timingSafeEqual(gotBuffer, expectedBuffer)
   ) {
+    if (/^\/v1\/(search-utr|test-login|recent|fam-create-order)$/.test(req.path)) {
+      console.warn('[PAYMENT_DIAG] auth_failed', JSON.stringify({ route: req.path }));
+    }
     return res.status(401).json({ ok: false, error: 'unauthorized' });
   }
 
@@ -39,16 +61,44 @@ function mapEmail(e) {
 }
 app.get('/health',(req,res)=>res.json({ok:true,service:'orvix-gmail-imap',version:1}));
 app.post('/v1/test-login',auth,async(req,res)=>{
- if(!valid(req.body)) return res.status(400).json({ok:false,error:'invalid_credentials'});
- const r=await fam.testLogin(cfg,account(req.body));
- res.status(r.ok?200:502).json({ok:r.ok,error:r.code});
+ if(!valid(req.body)) {
+   console.warn('[PAYMENT_DIAG] test_login_invalid_request');
+   return res.status(400).json({ok:false,error:'invalid_credentials'});
+ }
+ try {
+   const r=await fam.testLogin(cfg,account(req.body));
+   console.log('[PAYMENT_DIAG] test_login_result', JSON.stringify({ok:!!r.ok, code:r.code || 'unknown', account:cryptoHash(req.body.email.toLowerCase())}));
+   res.status(r.ok?200:502).json({ok:r.ok,error:r.code});
+ } catch (e) {
+   console.error('[PAYMENT_DIAG] test_login_exception', String((e && e.code) || 'internal_error').slice(0,60));
+   res.status(502).json({ok:false,error:'imap_connection_failed'});
+ }
 });
 app.post('/v1/search-utr',auth,async(req,res)=>{
- if(!valid(req.body)||! /^[A-Z0-9]{8,40}$/.test(req.body.utr||'')) return res.status(400).json({ok:false,error:'invalid_request'});
+ if(!valid(req.body)||! /^[A-Z0-9]{8,40}$/.test(req.body.utr||'')) {
+   console.warn('[PAYMENT_DIAG] search_utr_invalid_request', JSON.stringify({hasEmail:!!(req.body&&req.body.email),hasUtr:!!(req.body&&req.body.utr)}));
+   return res.status(400).json({ok:false,error:'invalid_request'});
+ }
  const id=crypto.createHash('sha256').update(req.body.email.toLowerCase()).digest('hex');
- const r=await gate.run(id,()=>fam.searchUtr(cfg,account(req.body),req.body.utr));
- if(r.status!=='ok') return res.status(502).json({ok:false,error:r.error});
- res.json({ok:true,emails:r.emails.map(mapEmail)});
+ try {
+   console.log('[PAYMENT_DIAG] search_utr_started', JSON.stringify({account:id.slice(0,10),utrLength:String(req.body.utr).length}));
+   const r=await gate.run(id,()=>fam.searchUtr(cfg,account(req.body),req.body.utr));
+   if(r.status!=='ok') {
+     console.warn('[PAYMENT_DIAG] search_utr_failed', JSON.stringify({account:id.slice(0,10),error:r.error || 'unknown'}));
+     return res.status(502).json({ok:false,error:r.error});
+   }
+   const counts = r.emails.reduce((a,e)=> {
+     if(e.senderOk) a.senderTrusted++;
+     if(e.utrMatch) a.utrMatched++;
+     if(e.amountPaise !== null) a.amountReadable++;
+     return a;
+   }, {senderTrusted:0,utrMatched:0,amountReadable:0});
+   console.log('[PAYMENT_DIAG] search_utr_completed', JSON.stringify({account:id.slice(0,10),emailsFound:r.emails.length,...counts}));
+   res.json({ok:true,emails:r.emails.map(mapEmail)});
+ } catch (e) {
+   console.error('[PAYMENT_DIAG] search_utr_exception', JSON.stringify({account:id.slice(0,10),code:String((e && e.code) || 'internal_error').slice(0,60)}));
+   res.status(502).json({ok:false,error:'imap_connection_failed'});
+ }
 });
 app.post('/v1/recent',auth,async(req,res)=>{
  if(!valid(req.body)) return res.status(400).json({ok:false,error:'invalid_credentials'});
@@ -75,8 +125,13 @@ app.post('/v1/recent',auth,async(req,res)=>{
    }
    await c.logout().catch(()=>{}); return emails;
   });
+  console.log('[PAYMENT_DIAG] recent_completed', JSON.stringify({account:id.slice(0,10),emailsFound:result.length}));
   res.json({ok:true,emails:result});
- }catch(e){res.status(502).json({ok:false,error:/auth|password|login/i.test(String(e.message))?'imap_login_failed':'imap_connection_failed'});}
+ }catch(e){
+  const code=/auth|password|login/i.test(String(e.message))?'imap_login_failed':'imap_connection_failed';
+  console.warn('[PAYMENT_DIAG] recent_failed', JSON.stringify({account:id.slice(0,10),error:code}));
+  res.status(502).json({ok:false,error:code});
+ }
 });
 
 
